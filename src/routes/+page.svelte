@@ -62,7 +62,7 @@
     </h1>
     <SwitchComponent
             bind:isChecked={is_connected}
-            bind:loading={switch1Loading || rotateLoading}
+            loading={switch1Loading || rotateLoading}
             on:change={switch1Handle}/>
     {connectionStatus}
     <button type="button"
