@@ -14,7 +14,17 @@ where
     S: AsRef<OsStr>,
 {
     let mut command = Command::new(WARP_CLI_PROGRAM);
-    command.args(args);
+    command.arg("--accept-tos").args(args);
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        command.env_remove(key);
+    }
     command
 }
 
@@ -153,7 +163,7 @@ impl Api {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
 
-        self.register_account()?;
+        self.register_account_with_retry()?;
         self.connect()
     }
 
@@ -194,6 +204,23 @@ impl Api {
     //         .output()
     //         .expect("failed to execute process");
     // }
+
+    fn register_account_with_retry(&self) -> Result<Response> {
+        let mut last_error: Option<AnyhowError> = None;
+
+        for wait_ms in [0, 2000, 4000, 8000, 12000, 16000] {
+            if wait_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            }
+
+            match self.register_account() {
+                Ok(response) => return Ok(response),
+                Err(err) => last_error = Some(err),
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow!("WARP registration failed")))
+    }
 
     pub fn register_account(&self) -> Result<Response> {
         let result: Output = warp_cli(["registration", "new"])
@@ -260,7 +287,6 @@ impl Api {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,7 +304,7 @@ mod tests {
         assert_eq!(command.get_program(), OsStr::new("warp-cli.exe"));
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            vec![OsStr::new("connect")]
+            vec![OsStr::new("--accept-tos"), OsStr::new("connect")]
         );
     }
 }

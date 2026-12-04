@@ -3,6 +3,8 @@ use std::sync::Mutex;
 use tauri::State;
 
 pub mod api;
+pub mod proxy_gate;
+pub mod psiphon;
 pub mod warp_direct;
 use api::*;
 
@@ -13,7 +15,7 @@ async fn connect_api(api: State<'_, Mutex<Api>>) -> Result<bool, String> {
     if warp_direct::available().unwrap_or(false)
         && warp_direct::start(WARP_DIRECT_PORT as f64).await.is_ok()
     {
-        return Ok(warp_direct::ready(WARP_DIRECT_PORT));
+        return Ok(warp_direct::connected(WARP_DIRECT_PORT).await);
     }
 
     let api = api.lock().unwrap();
@@ -26,6 +28,8 @@ async fn connect_api(api: State<'_, Mutex<Api>>) -> Result<bool, String> {
 #[tauri::command]
 async fn disconnect_api(api: State<'_, Mutex<Api>>) -> Result<bool, String> {
     let _ = warp_direct::stop().await;
+    let _ = psiphon::stop_psiphon().await;
+    proxy_gate::drop_gate_tunnels();
 
     let api = api.lock().unwrap();
     Ok(api.disconnect().unwrap_or_else(|err| {
@@ -35,8 +39,8 @@ async fn disconnect_api(api: State<'_, Mutex<Api>>) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn status_api(api: State<'_, Mutex<Api>>) -> Result<Response, Response> {
-    if warp_direct::ready(WARP_DIRECT_PORT) {
+async fn status_api(api: State<'_, Mutex<Api>>) -> Result<Response, Response> {
+    if warp_direct::connected(WARP_DIRECT_PORT).await {
         return Ok(Response::new(StatusCode::Success, "", "Connected"));
     }
 
@@ -51,16 +55,16 @@ fn status_api(api: State<'_, Mutex<Api>>) -> Result<Response, Response> {
 }
 
 #[tauri::command]
-fn is_connected_api(api: State<'_, Mutex<Api>>) -> bool {
-    if warp_direct::ready(WARP_DIRECT_PORT) {
-        return true;
+async fn is_connected_api(api: State<'_, Mutex<Api>>) -> Result<bool, String> {
+    if warp_direct::connected(WARP_DIRECT_PORT).await {
+        return Ok(true);
     }
 
     let api = api.lock().unwrap();
-    api.is_connected().unwrap_or_else(|err| {
+    Ok(api.is_connected().unwrap_or_else(|err| {
         eprintln!("Error checking connection: {}", err);
         false
-    })
+    }))
 }
 
 // #[tauri::command]
@@ -78,13 +82,18 @@ fn is_connected_api(api: State<'_, Mutex<Api>>) -> bool {
 #[tauri::command]
 async fn rotate_api(api: State<'_, Mutex<Api>>) -> Result<bool, String> {
     if warp_direct::available().unwrap_or(false) {
-        return Ok(match warp_direct::rotate(WARP_DIRECT_PORT as f64).await {
-            Ok(_) => warp_direct::ready(WARP_DIRECT_PORT),
-            Err(err) => {
-                eprintln!("Error rotating built-in WARP registration: {}", err);
-                false
-            }
-        });
+        match warp_direct::rotate(WARP_DIRECT_PORT as f64).await {
+            Ok(_) if warp_direct::connected(WARP_DIRECT_PORT).await => return Ok(true),
+            Ok(_) => eprintln!("Built-in WARP rotation did not verify warp=on"),
+            Err(err) => eprintln!("Error rotating built-in WARP registration: {}", err),
+        }
+    }
+
+    if psiphon::installed() {
+        let result = psiphon::rotate_psiphon().await;
+        if result["ok"].as_bool() == Some(true) {
+            return Ok(true);
+        }
     }
 
     let result = {
@@ -99,6 +108,41 @@ async fn rotate_api(api: State<'_, Mutex<Api>>) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn proxy_gate_start_api(upstream: String) -> Result<serde_json::Value, String> {
+    Ok(proxy_gate::proxy_env(upstream))
+}
+
+#[tauri::command]
+fn proxy_gate_set_upstream_api(upstream: String) {
+    proxy_gate::set_upstream(upstream);
+}
+
+#[tauri::command]
+fn proxy_gate_drop_api() {
+    proxy_gate::drop_gate_tunnels();
+}
+
+#[tauri::command]
+fn psiphon_installed_api() -> bool {
+    psiphon::installed()
+}
+
+#[tauri::command]
+async fn psiphon_start_api(region: String) -> serde_json::Value {
+    psiphon::start_psiphon(&region).await
+}
+
+#[tauri::command]
+async fn psiphon_stop_api() -> Result<(), String> {
+    psiphon::stop_psiphon().await
+}
+
+#[tauri::command]
+async fn psiphon_rotate_api() -> serde_json::Value {
+    psiphon::rotate_psiphon().await
+}
+
+#[tauri::command]
 fn warp_direct_tunnel_path_api() -> Result<String, String> {
     warp_direct::tunnel_path()
 }
@@ -106,6 +150,21 @@ fn warp_direct_tunnel_path_api() -> Result<String, String> {
 #[tauri::command]
 fn warp_direct_available_api() -> Result<bool, String> {
     warp_direct::available()
+}
+
+#[tauri::command]
+async fn warp_direct_trace_api(port: u16) -> Result<Option<warp_direct::WarpTrace>, String> {
+    warp_direct::trace_warp(port).await
+}
+
+#[tauri::command]
+async fn warp_direct_connected_api(port: u16) -> Result<bool, String> {
+    Ok(warp_direct::connected(port).await)
+}
+
+#[tauri::command]
+async fn warp_direct_ipv6_connected_api(port: u16) -> Result<bool, String> {
+    Ok(warp_direct::ipv6_connected(port).await)
 }
 
 #[tauri::command]
@@ -198,6 +257,9 @@ pub fn run() {
             rotate_api,
             warp_direct_tunnel_path_api,
             warp_direct_available_api,
+            warp_direct_trace_api,
+            warp_direct_connected_api,
+            warp_direct_ipv6_connected_api,
             warp_direct_port_of_api,
             warp_direct_register_api,
             warp_direct_config_api,
@@ -207,6 +269,13 @@ pub fn run() {
             warp_direct_start_api,
             warp_direct_start_force_api,
             warp_direct_rotate_api,
+            proxy_gate_start_api,
+            proxy_gate_set_upstream_api,
+            proxy_gate_drop_api,
+            psiphon_installed_api,
+            psiphon_start_api,
+            psiphon_stop_api,
+            psiphon_rotate_api,
             register_account_api,
             delete_account_api,
         ])

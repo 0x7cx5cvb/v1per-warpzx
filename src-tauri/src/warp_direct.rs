@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::os::windows::process::CommandExt;
 
 const WIREPROXY: &str = "wireproxy.exe";
+const TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const WARP_ENDPOINTS: [&str; 4] = [
     "162.159.192.1:2408",
     "162.159.192.1:500",
@@ -215,6 +216,9 @@ pub async fn rotate(port: f64) -> Result<Value, String> {
     forget()?;
     let port = port_to_u16(port)?;
     warp_direct_start(port, true).await?;
+    if !connected(port).await {
+        return Err("The WARP tunnel did not verify warp=on.".into());
+    }
     profile()
 }
 
@@ -416,6 +420,61 @@ async fn spawn_warp_tunnel(
 
 pub fn ready(port: u16) -> bool {
     ready_probe(port, 2_000)
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WarpTrace {
+    pub ip: String,
+    pub loc: Option<String>,
+    pub warp_on: bool,
+}
+
+pub async fn trace_warp(port: u16) -> Result<Option<WarpTrace>, String> {
+    let proxy =
+        reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(TRACE_URL)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let body = resp.text().await.unwrap_or_default();
+    let warp_on = body.lines().any(|line| line.trim() == "warp=on");
+    let Some(ip) = parse_trace_field(&body, "ip") else {
+        return Ok(None);
+    };
+
+    Ok(Some(WarpTrace {
+        ip,
+        loc: parse_trace_field(&body, "loc"),
+        warp_on,
+    })
+    .filter(|trace| trace.warp_on))
+}
+
+pub async fn connected(port: u16) -> bool {
+    trace_warp(port).await.ok().flatten().is_some()
+}
+
+pub async fn ipv6_connected(port: u16) -> bool {
+    trace_warp(port).await.ok().flatten().is_some_and(|trace| {
+        trace
+            .ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_ipv6())
+    })
+}
+
+fn parse_trace_field(out: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    out.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn ready_probe(port: u16, timeout_ms: u64) -> bool {
